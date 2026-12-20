@@ -67,11 +67,16 @@ const VALID_APPROVED_REVIEW: ReviewResult = {
 };
 
 describe('REVIEWER_CONFIG', () => {
-  it('pins the expected Gemini model, temperature, and JSON mime type', () => {
+  it('pins the expected Gemini model, temperature, JSON mime type, and Architect/QA checklist', () => {
     expect(REVIEWER_CONFIG.model).toBe('gemini-2.5-flash');
     expect(REVIEWER_CONFIG.temperature).toBe(0.1);
     expect(REVIEWER_CONFIG.responseMimeType).toBe('application/json');
     expect(REVIEWER_CONFIG.systemInstruction.length).toBeGreaterThan(100);
+    expect(REVIEWER_CONFIG.systemInstruction).toMatch(/Staff Software Architect/i);
+    expect(REVIEWER_CONFIG.systemInstruction).toMatch(/Senior QA Engineer/i);
+    expect(REVIEWER_CONFIG.systemInstruction).toMatch(/Security & Data Safety/i);
+    expect(REVIEWER_CONFIG.systemInstruction).toMatch(/QA & Edge-Case Reliability/i);
+    expect(REVIEWER_CONFIG.systemInstruction).toMatch(/Architecture & Contracts/i);
   });
 });
 
