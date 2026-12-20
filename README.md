@@ -1,0 +1,150 @@
+# custom-llm-pr-reviewer
+
+> **Powered by Antigravity** — built and tested at no cost.
+
+Local CLI tool written in **TypeScript (Node.js)** to review code changes (`git diff` or a `.diff` file) using a **customized LLM via the official Gemini API (`@google/genai`)**, with no Ollama or AWS services required.
+
+Built with three reliability layers:
+1. **Versioned customization** (`src/config/reviewer.config.ts`): strict Senior Code Reviewer `systemInstruction`, `temperature: 0.1`, and `gemini-2.5-flash`.
+2. **Native Structured Output** (`src/schemas/review.schema.ts`): Gemini SDK `responseSchema` plus its standard JSON Schema Draft-07 equivalent.
+3. **Runtime validation** using **Zod**, paired with deterministic **Vitest** unit tests that mock the Gemini SDK (no API key required).
+
+## Execution Flow
+
+```mermaid
+flowchart TD
+    A["CLI Input (.diff file or git diff)"] --> B["loadDiffInput()"]
+    B --> C["buildReviewPrompt()"]
+    D["REVIEWER_CONFIG (model, temperature, systemInstruction)"] --> E["Gemini API (@google/genai)"]
+    F["reviewResponseSchema (Structured Output)"] --> E
+    C --> E
+    E --> G["Raw JSON response"]
+    G --> H["parseAndValidateReview() (JSON.parse + Zod)"]
+    H -->|Valid| I["stdout: Pretty JSON"]
+    H -->|Invalid| J["Descriptive error (exit code 1)"]
+```
+
+## Project Structure
+
+```text
+custom-llm-pr-reviewer/
+├── src/
+│   ├── config/
+│   │   └── reviewer.config.ts   # Versioned LLM customization
+│   ├── schemas/
+│   │   └── review.schema.ts     # Zod + JSON Schema + Gemini responseSchema
+│   └── index.ts                 # CLI and testable core functions
+├── samples/
+│   └── sample.diff              # Realistic diff with bugs & code smells
+├── tests/
+│   └── review.test.ts           # Vitest unit tests mocking @google/genai
+├── .env.example                 # Template with GEMINI_API_KEY=
+├── .gitignore
+├── package.json
+├── tsconfig.json
+└── README.md
+```
+
+## Requirements
+
+- **Node.js** `>= 20`
+- **Git** (when reviewing live `git diff`)
+- A **Gemini API Key** from [Google AI Studio](https://aistudio.google.com/apikey) (only needed for live reviews; unit tests do not require it).
+
+## Installation
+
+```bash
+npm install
+cp .env.example .env
+# Edit .env and set GEMINI_API_KEY=
+```
+
+## Usage
+
+```bash
+# 1. Run unit tests (no API key required)
+npm test
+
+# 2. Build TypeScript into dist/
+npm run build
+
+# 3. Review the included sample diff
+npm run review -- samples/sample.diff
+
+# 4. Review current unstaged git changes (`git diff`)
+npm run review
+
+# 5. Review committed, unpushed changes (falls back to origin base branch)
+npm run review -- --unpushed
+
+# 6. Run in dev mode or display CLI help
+npm run dev -- --help
+```
+
+> **Tip:** Status logs go to `stderr` and pure JSON goes to `stdout`, making it easy to pipe into tools like `jq`:
+> ```bash
+> npm run review -- samples/sample.diff | jq '.approved'
+> ```
+
+### Troubleshooting: TLS Certificate Error (`UNABLE_TO_GET_ISSUER_CERT_LOCALLY`)
+
+If Node.js fails with:
+
+```text
+[pr-reviewer] Error: fetch failed (cause: UNABLE_TO_GET_ISSUER_CERT_LOCALLY: unable to get local issuer certificate)
+```
+
+pass the system CA certificate bundle via `NODE_EXTRA_CA_CERTS` (on macOS, `/etc/ssl/cert.pem`):
+
+```bash
+NODE_EXTRA_CA_CERTS=/etc/ssl/cert.pem npm run review -- --unpushed
+```
+
+To make it permanent in your shell (`~/.zshrc` or `~/.bashrc`):
+
+```bash
+export NODE_EXTRA_CA_CERTS="/etc/ssl/cert.pem"
+```
+
+> **Note:** Set `NODE_EXTRA_CA_CERTS` in your shell environment, not inside `.env` — Node.js reads it at process startup before `dotenv` loads `.env`. If you are behind a corporate proxy or VPN with a custom root CA, point `NODE_EXTRA_CA_CERTS` to that `.pem` file instead. Never disable TLS verification with `NODE_TLS_REJECT_UNAUTHORIZED=0`.
+
+## Example JSON Output
+
+```json
+{
+  "summary": "This change introduces a critical SQL injection vulnerability, a hardcoded JWT secret fallback, secret logging, unvalidated discount math, and a silent catch block.",
+  "risks": [
+    {
+      "severity": "CRITICAL",
+      "description": "findUserByEmail interpolates untrusted email input directly into the SQL query string, enabling SQL injection.",
+      "suggestion": "Restore the parameterized query: db.query('SELECT id, email, role, discount_percent FROM users WHERE email = $1', [email])."
+    },
+    {
+      "severity": "HIGH",
+      "description": "JWT_SECRET falls back to a hardcoded string ('dev-fallback-secret-123') when the environment variable is unset.",
+      "suggestion": "Fail fast at startup if process.env.JWT_SECRET is missing."
+    },
+    {
+      "severity": "HIGH",
+      "description": "issueSessionToken logs the full user payload and JWT_SECRET in plaintext.",
+      "suggestion": "Remove the secret and sensitive payload fields from logs; log only the user ID if needed."
+    },
+    {
+      "severity": "MEDIUM",
+      "description": "calculateFinalPrice does not validate that discountPercent is within [0, 100] or that price is non-negative.",
+      "suggestion": "Validate price >= 0 and clamp or reject discount values outside 0..100."
+    },
+    {
+      "severity": "LOW",
+      "description": "deactivateUser silently swallows all exceptions, hiding database errors.",
+      "suggestion": "Log the caught error with context before returning false or rethrow it."
+    }
+  ],
+  "releaseNote": "Adds discount calculation, JWT session token issuing, and user deactivation helpers (blocked on security fixes).",
+  "approved": false
+}
+```
+
+## Credits
+
+This project was **powered by Antigravity** (created at no cost).
