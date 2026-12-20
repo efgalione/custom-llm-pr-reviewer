@@ -17,9 +17,11 @@ Always use these commands to validate changes before marking a task complete:
 - **Install dependencies**: `npm install`
 - **Local run (dev / help)**: `npm run dev -- --help`
 - **Review diff / sample**: `npm run review` or `npm run review -- samples/sample.diff`
-- **Linter / Format**: Not configured in this repo yet (do not invent `npm run lint`).
+- **Linter**: `npm run lint` (ESLint via `eslint.config.mjs`)
 - **Typecheck**: `npx tsc --noEmit` (or `npm run build`, which runs `tsc` and emits `dist/`)
 - **Tests**: `npm test` (watch mode: `npm run test:watch`)
+- **Coverage**: `npm run coverage` (`vitest run --coverage`)
+- **Security scan**: `npm run security` (`npm audit --omit=dev --audit-level=high`)
 - **Build**: `npm run build`
 - **OpenSpec validation**: `npx openspec validate <change-name> --strict`
 

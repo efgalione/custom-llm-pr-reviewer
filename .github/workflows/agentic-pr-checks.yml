@@ -1,0 +1,97 @@
+name: Agentic PR Checks
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+concurrency:
+  group: agentic-pr-checks-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  verify-and-remediate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout PR head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Prepare log directory
+        run: mkdir -p "${{ runner.temp }}/pr-check-logs"
+
+      - name: Run lint
+        id: lint
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npm run lint 2>&1 | tee "${{ runner.temp }}/pr-check-logs/lint.log"
+
+      - name: Run coverage
+        id: coverage
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npm run coverage 2>&1 | tee "${{ runner.temp }}/pr-check-logs/coverage.log"
+
+      - name: Run tests
+        id: test
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npm test 2>&1 | tee "${{ runner.temp }}/pr-check-logs/test.log"
+
+      - name: Run security scan
+        id: security
+        continue-on-error: true
+        run: |
+          set -o pipefail
+          npm run security 2>&1 | tee "${{ runner.temp }}/pr-check-logs/security.log"
+
+      - name: Clean passing check logs
+        run: |
+          if [ "${{ steps.lint.outcome }}" = "success" ]; then rm -f "${{ runner.temp }}/pr-check-logs/lint.log"; fi
+          if [ "${{ steps.coverage.outcome }}" = "success" ]; then rm -f "${{ runner.temp }}/pr-check-logs/coverage.log"; fi
+          if [ "${{ steps.test.outcome }}" = "success" ]; then rm -f "${{ runner.temp }}/pr-check-logs/test.log"; fi
+          if [ "${{ steps.security.outcome }}" = "success" ]; then rm -f "${{ runner.temp }}/pr-check-logs/security.log"; fi
+
+      - name: Run agentic remediation and open fix PR
+        if: |
+          (steps.lint.outcome == 'failure' || steps.coverage.outcome == 'failure' || steps.test.outcome == 'failure' || steps.security.outcome == 'failure') &&
+          github.event.pull_request.head.repo.fork == false &&
+          !startsWith(github.head_ref, 'agentic-fix/') &&
+          env.GEMINI_API_KEY != ''
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          npx tsx scripts/agentic-fix.ts \
+            --pr "${{ github.event.pull_request.number }}" \
+            --base "${{ github.head_ref }}" \
+            --logs-dir "${{ runner.temp }}/pr-check-logs"
+
+      - name: Fail job if any verification check failed
+        if: |
+          steps.lint.outcome == 'failure' ||
+          steps.coverage.outcome == 'failure' ||
+          steps.test.outcome == 'failure' ||
+          steps.security.outcome == 'failure'
+        run: |
+          echo "One or more PR verification checks failed. See step logs or the remediation PR (if opened)."
+          exit 1
