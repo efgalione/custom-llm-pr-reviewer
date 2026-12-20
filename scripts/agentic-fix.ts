@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, statSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import {
+  assertSafeRepoPath,
   redactSensitiveText,
   runRemediation,
   type CheckFailure,
@@ -14,6 +15,11 @@ import {
 import { createGeminiClient } from '../src/index.js';
 
 export const REMEDIATION_BRANCH_PREFIX = 'agentic-fix/pr-';
+
+const BASE_CONTEXT_FILES = ['package.json', 'tsconfig.json', 'eslint.config.mjs'];
+const MAX_CONTEXT_FILES = 15;
+const FAILURE_PATH_PATTERN =
+  /\b((?:src|tests|scripts|evals)\/[A-Za-z0-9_./-]+\.(?:ts|tsx|js|mjs|cjs|json))\b/g;
 
 export const VERIFY_COMMANDS: Array<{ check: string; command: string }> = [
   { check: 'lint', command: 'npm run lint' },
@@ -150,6 +156,73 @@ export function collectFailures(
   return failures;
 }
 
+function getChangedFiles(repoRoot: string, execFile: ExecFileRunner): string[] {
+  for (const range of ['origin/main...HEAD', 'HEAD~1..HEAD']) {
+    try {
+      const output = execFile('git', ['diff', '--name-only', range], repoRoot);
+      const files = output
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean);
+      if (files.length > 0) {
+        return files;
+      }
+    } catch {
+      // Ignore missing base ref or shallow history and try next fallback.
+    }
+  }
+  return [];
+}
+
+/**
+ * Collects safe, existing repository files relevant to the failing checks
+ * (base configs, PR-changed files, and paths referenced in failure logs).
+ */
+export function collectContextFiles(
+  repoRoot: string,
+  failures: CheckFailure[],
+  execFile: ExecFileRunner = defaultExecFileRunner,
+): string[] {
+  const seen = new Set<string>();
+  const selected: string[] = [];
+
+  const tryAdd = (rawPath: string): void => {
+    const normalized = rawPath.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    if (!normalized || seen.has(normalized) || selected.length >= MAX_CONTEXT_FILES) {
+      return;
+    }
+
+    try {
+      const safePath = assertSafeRepoPath(repoRoot, normalized);
+      if (!existsSync(safePath) || !statSync(safePath).isFile()) {
+        return;
+      }
+      seen.add(normalized);
+      selected.push(normalized);
+    } catch {
+      // Skip unsafe or restricted paths.
+    }
+  };
+
+  for (const file of BASE_CONTEXT_FILES) {
+    tryAdd(file);
+  }
+
+  for (const file of getChangedFiles(repoRoot, execFile)) {
+    tryAdd(file);
+  }
+
+  for (const failure of failures) {
+    for (const match of failure.output.matchAll(FAILURE_PATH_PATTERN)) {
+      if (match[1]) {
+        tryAdd(match[1]);
+      }
+    }
+  }
+
+  return selected;
+}
+
 /**
  * Commits remediation changes on `agentic-fix/pr-<number>`, pushes the branch,
  * and opens a pull request targeting `baseBranch` (`--base`) without auto-merge.
@@ -255,9 +328,7 @@ async function main(): Promise<void> {
   }
 
   const client = createGeminiClient(process.env.GEMINI_API_KEY ?? '');
-  const contextFiles = ['package.json', 'tsconfig.json', 'eslint.config.mjs'].filter((f) =>
-    existsSync(resolve(repoRoot, f)),
-  );
+  const contextFiles = collectContextFiles(repoRoot, failures);
 
   const outcome = await runRemediation({
     repoRoot,
