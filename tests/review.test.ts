@@ -203,55 +203,36 @@ describe('reviewDiff (mocked Gemini SDK)', () => {
 });
 
 describe('parseCliArgs', () => {
-  it('parses default, file path, --unpushed, --include-lockfiles, and --help flags', () => {
+  it('parses default, file path, --include-lockfiles, and --help flags', () => {
     expect(parseCliArgs([])).toEqual({
       help: false,
-      unpushed: false,
       includeLockfiles: false,
       diffFilePath: undefined,
     });
     expect(parseCliArgs(['samples/sample.diff'])).toEqual({
       help: false,
-      unpushed: false,
       includeLockfiles: false,
       diffFilePath: 'samples/sample.diff',
     });
-    expect(parseCliArgs(['--unpushed'])).toEqual({
-      help: false,
-      unpushed: true,
-      includeLockfiles: false,
-      diffFilePath: undefined,
-    });
     expect(parseCliArgs(['--include-lockfiles'])).toEqual({
       help: false,
-      unpushed: false,
-      includeLockfiles: true,
-      diffFilePath: undefined,
-    });
-    expect(parseCliArgs(['--unpushed', '--include-lockfiles'])).toEqual({
-      help: false,
-      unpushed: true,
       includeLockfiles: true,
       diffFilePath: undefined,
     });
     expect(parseCliArgs(['--help'])).toEqual({
       help: true,
-      unpushed: false,
       includeLockfiles: false,
       diffFilePath: undefined,
     });
     expect(parseCliArgs(['-h'])).toEqual({
       help: true,
-      unpushed: false,
       includeLockfiles: false,
       diffFilePath: undefined,
     });
   });
 
-  it('rejects combining --unpushed or --include-lockfiles with a diff file path', () => {
-    expect(() => parseCliArgs(['--unpushed', 'samples/sample.diff'])).toThrow(
-      /Cannot combine --unpushed/i,
-    );
+  it('rejects --unpushed and combining --include-lockfiles with a diff file path', () => {
+    expect(() => parseCliArgs(['--unpushed'])).toThrow(/Unknown option: --unpushed/i);
     expect(() => parseCliArgs(['--include-lockfiles', 'samples/sample.diff'])).toThrow(
       /Cannot combine --include-lockfiles/i,
     );
@@ -325,8 +306,17 @@ describe('loadDiffInput', () => {
     );
   });
 
-  it('loads committed unpushed changes via resolved upstream merge-base diff', () => {
+  it('falls back to committed unpushed changes via resolved upstream merge-base diff when working tree is clean', () => {
     const gitRunner = vi.fn((args: string[]) => {
+      if (args[0] === 'diff' && args[1] === '--') {
+        return '';
+      }
+      if (args[0] === 'diff' && args[1] === '--cached') {
+        return '';
+      }
+      if (args[0] === 'ls-files') {
+        return '';
+      }
       if (args[0] === 'rev-parse') {
         return 'origin/feat-init\n';
       }
@@ -336,13 +326,13 @@ describe('loadDiffInput', () => {
       throw new Error(`Unexpected git args: ${args.join(' ')}`);
     });
 
-    const loaded = loadDiffInput(undefined, { unpushed: true, gitRunner });
+    const loaded = loadDiffInput(undefined, { gitRunner });
 
     expect(loaded.source).toBe('git diff origin/feat-init...HEAD');
     expect(loaded.content).toContain('export const ok = true;');
   });
 
-  it('throws a clear error when there are no unpushed commits', () => {
+  it('throws a clear error when working tree is clean and there are no unpushed commits', () => {
     const gitRunner = vi.fn((args: string[]) => {
       if (args[0] === 'rev-parse') {
         return 'origin/main\n';
@@ -350,15 +340,12 @@ describe('loadDiffInput', () => {
       return '';
     });
 
-    expect(() => loadDiffInput(undefined, { unpushed: true, gitRunner })).toThrow(
-      /No committed, unpushed changes found/i,
+    expect(() => loadDiffInput(undefined, { gitRunner })).toThrow(
+      /No unstaged, staged, or untracked changes found.*committed unpushed changes/i,
     );
   });
 
-  it('rejects combining unpushed or includeLockfiles option with a diff file path', () => {
-    expect(() => loadDiffInput('samples/sample.diff', { unpushed: true })).toThrow(
-      /Cannot combine --unpushed/i,
-    );
+  it('rejects combining includeLockfiles option with a diff file path', () => {
     expect(() => loadDiffInput('samples/sample.diff', { includeLockfiles: true })).toThrow(
       /Cannot combine --include-lockfiles/i,
     );
@@ -501,6 +488,9 @@ describe('loadDiffInput', () => {
       if (args[0] === 'ls-files') {
         return '';
       }
+      if (args[0] === 'rev-parse' || args[0] === 'symbolic-ref') {
+        throw new Error('no upstream');
+      }
       throw new Error(`Unexpected git args: ${args.join(' ')}`);
     });
 
@@ -509,7 +499,7 @@ describe('loadDiffInput', () => {
     );
   });
 
-  it('includes lockfiles in default and --unpushed modes when includeLockfiles is true', () => {
+  it('includes lockfiles in working tree and unpushed fallback modes when includeLockfiles is true', () => {
     const defaultRunner = vi.fn((args: string[]) => {
       if (args.length === 1 && args[0] === 'diff') {
         return 'diff --git a/package-lock.json b/package-lock.json\n+  "version": "1.0.1"\n';
@@ -531,6 +521,15 @@ describe('loadDiffInput', () => {
     expect(defaultRunner).toHaveBeenCalledWith(['diff']);
 
     const unpushedRunner = vi.fn((args: string[]) => {
+      if (args.length === 1 && args[0] === 'diff') {
+        return '';
+      }
+      if (args.length === 2 && args[0] === 'diff' && args[1] === '--cached') {
+        return '';
+      }
+      if (args.length === 3 && args[0] === 'ls-files') {
+        return '';
+      }
       if (args[0] === 'rev-parse') {
         return 'origin/main\n';
       }
@@ -541,7 +540,6 @@ describe('loadDiffInput', () => {
     });
 
     const unpushedLoaded = loadDiffInput(undefined, {
-      unpushed: true,
       includeLockfiles: true,
       gitRunner: unpushedRunner,
     });
