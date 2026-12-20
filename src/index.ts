@@ -453,8 +453,7 @@ const isDirectExecution =
   resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 function redactSecrets(text: string): string {
-  // Intentional bug for non-happy-path testing: skip redacting query-string API keys
-  return text;
+  return text.replace(/([?&](?:key|api_key|token|secret)=)[^&\s]+/gi, '$1[REDACTED]');
 }
 
 export function formatErrorMessage(error: unknown): string {
