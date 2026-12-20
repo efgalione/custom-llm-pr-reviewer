@@ -7,18 +7,18 @@ Defines the local CLI workflow that accepts a diff file or reads live git change
 ## Requirements
 
 ### Requirement: Diff Input Loading
-The CLI SHALL accept an optional diff file path as its first positional argument, and when omitted SHALL read unstaged repository changes from `git diff`.
+The CLI SHALL accept an optional diff file path as its first positional argument, and when omitted (without `--unpushed`) SHALL collect unstaged changes (`git diff`), staged changes (`git diff --cached`), and non-ignored untracked files (`git ls-files --others --exclude-standard`, diffed via `git diff --no-index -- /dev/null <file>` while skipping empty or binary files) into a single combined diff.
 
 #### Scenario: Reviewing a diff file argument
 - **WHEN** the user runs the CLI with a path to a readable, non-empty `.diff` file
 - **THEN** the CLI reads that file content as the review input
 
-#### Scenario: Defaulting to live git diff
-- **WHEN** the user runs the CLI without a file path inside a git repository with unstaged changes
-- **THEN** the CLI executes `git diff` and uses its output as the review input
+#### Scenario: Defaulting to live git working tree diff
+- **WHEN** the user runs the CLI without a file path or `--unpushed` inside a git repository with unstaged, staged, or untracked changes
+- **THEN** the CLI combines diffs from `git diff`, `git diff --cached`, and non-empty, non-binary untracked files from `git ls-files --others --exclude-standard` as the review input
 
 #### Scenario: Missing or empty diff input
-- **WHEN** the specified diff file does not exist, is empty, or `git diff` returns no changes
+- **WHEN** the specified diff file does not exist, is empty, or the working tree has no unstaged, staged, or non-binary untracked changes
 - **THEN** the CLI terminates with a non-zero exit code and writes a descriptive error message to `stderr`
 
 ### Requirement: Versioned Reviewer Configuration

@@ -334,6 +334,131 @@ describe('loadDiffInput', () => {
       /Cannot combine --unpushed/i,
     );
   });
+
+  it('loads only unstaged changes in default mode', () => {
+    const gitRunner = vi.fn((args: string[]) => {
+      if (args.length === 1 && args[0] === 'diff') {
+        return 'diff --git a/src/unstaged.ts b/src/unstaged.ts\n+export const unstaged = 1;\n';
+      }
+      if (args[0] === 'diff' && args[1] === '--cached') {
+        return '';
+      }
+      if (args[0] === 'ls-files') {
+        return '';
+      }
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    });
+
+    const loaded = loadDiffInput(undefined, { gitRunner });
+
+    expect(loaded.source).toBe('git diff');
+    expect(loaded.content).toContain('export const unstaged = 1;');
+  });
+
+  it('loads only staged changes in default mode', () => {
+    const gitRunner = vi.fn((args: string[]) => {
+      if (args.length === 1 && args[0] === 'diff') {
+        return '';
+      }
+      if (args[0] === 'diff' && args[1] === '--cached') {
+        return 'diff --git a/src/staged.ts b/src/staged.ts\n+export const staged = 1;\n';
+      }
+      if (args[0] === 'ls-files') {
+        return '';
+      }
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    });
+
+    const loaded = loadDiffInput(undefined, { gitRunner });
+
+    expect(loaded.source).toBe('git diff');
+    expect(loaded.content).toContain('export const staged = 1;');
+  });
+
+  it('loads only untracked files in default mode, handling --no-index exit code 1 and skipping binary/empty files', () => {
+    const gitRunner = vi.fn((args: string[]) => {
+      if (args.length === 1 && args[0] === 'diff') {
+        return '';
+      }
+      if (args[0] === 'diff' && args[1] === '--cached') {
+        return '';
+      }
+      if (args[0] === 'ls-files') {
+        return 'src/new.ts\nempty.txt\nlogo.png\n';
+      }
+      if (args[0] === 'diff' && args[1] === '--no-index') {
+        const target = args[4];
+        if (target === 'src/new.ts') {
+          throw Object.assign(new Error('Command failed with exit code 1'), {
+            status: 1,
+            stdout: 'diff --git a/dev/null b/src/new.ts\nnew file mode 100644\n+export const created = true;\n',
+          });
+        }
+        if (target === 'empty.txt') {
+          return '';
+        }
+        if (target === 'logo.png') {
+          throw Object.assign(new Error('Command failed with exit code 1'), {
+            status: 1,
+            stdout: 'diff --git a/dev/null b/logo.png\nBinary files /dev/null and b/logo.png differ\n',
+          });
+        }
+      }
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    });
+
+    const loaded = loadDiffInput(undefined, { gitRunner });
+
+    expect(loaded.source).toBe('git diff');
+    expect(loaded.content).toContain('export const created = true;');
+    expect(loaded.content).not.toContain('logo.png');
+    expect(gitRunner).toHaveBeenCalledWith(['ls-files', '--others', '--exclude-standard']);
+    expect(gitRunner).toHaveBeenCalledWith(['diff', '--no-index', '--', '/dev/null', 'src/new.ts']);
+  });
+
+  it('combines unstaged, staged, and untracked changes into a single LoadedDiff', () => {
+    const gitRunner = vi.fn((args: string[]) => {
+      if (args.length === 1 && args[0] === 'diff') {
+        return 'diff --git a/src/a.ts b/src/a.ts\n+const a = 1;\n';
+      }
+      if (args[0] === 'diff' && args[1] === '--cached') {
+        return 'diff --git a/src/b.ts b/src/b.ts\n+const b = 2;\n';
+      }
+      if (args[0] === 'ls-files') {
+        return 'src/c.ts\n';
+      }
+      if (args[0] === 'diff' && args[1] === '--no-index' && args[4] === 'src/c.ts') {
+        return 'diff --git a/dev/null b/src/c.ts\n+const c = 3;\n';
+      }
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    });
+
+    const loaded = loadDiffInput(undefined, { gitRunner });
+
+    expect(loaded.source).toBe('git diff');
+    expect(loaded.content).toContain('const a = 1;');
+    expect(loaded.content).toContain('const b = 2;');
+    expect(loaded.content).toContain('const c = 3;');
+  });
+
+  it('throws a descriptive error when there are no unstaged, staged, or untracked changes', () => {
+    const gitRunner = vi.fn((args: string[]) => {
+      if (args.length === 1 && args[0] === 'diff') {
+        return '';
+      }
+      if (args[0] === 'diff' && args[1] === '--cached') {
+        return '';
+      }
+      if (args[0] === 'ls-files') {
+        return '';
+      }
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    });
+
+    expect(() => loadDiffInput(undefined, { gitRunner })).toThrow(
+      /No unstaged, staged, or untracked changes found/i,
+    );
+  });
 });
 
 describe('formatErrorMessage', () => {

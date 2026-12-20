@@ -50,12 +50,89 @@ const MAX_GIT_BUFFER_BYTES = 10 * 1024 * 1024; // 10 MB
 export const DEFAULT_MAX_DIFF_CHARS = 120_000;
 export const LARGE_DIFF_WARN_CHARS = 48_000;
 
+function isGitNoIndexDiffWithChanges(
+  args: string[],
+  error: unknown,
+): error is { status: number; stdout: string } {
+  return (
+    args.includes('--no-index') &&
+    error !== null &&
+    typeof error === 'object' &&
+    'status' in error &&
+    error.status === 1 &&
+    'stdout' in error &&
+    typeof error.stdout === 'string'
+  );
+}
+
 function defaultGitRunner(args: string[]): string {
-  return execFileSync('git', args, {
-    encoding: 'utf8',
-    maxBuffer: MAX_GIT_BUFFER_BYTES,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+  try {
+    return execFileSync('git', args, {
+      encoding: 'utf8',
+      maxBuffer: MAX_GIT_BUFFER_BYTES,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+  } catch (error) {
+    if (isGitNoIndexDiffWithChanges(args, error)) {
+      return error.stdout;
+    }
+    throw error;
+  }
+}
+
+function isBinaryDiffOutput(diffOutput: string): boolean {
+  return /^Binary files .+ differ$/m.test(diffOutput) || /^GIT binary patch$/m.test(diffOutput);
+}
+
+function runUntrackedFileDiff(gitRunner: GitRunner, filePath: string): string {
+  const args = ['diff', '--no-index', '--', '/dev/null', filePath];
+  let rawDiff: string;
+
+  try {
+    rawDiff = gitRunner(args);
+  } catch (error) {
+    if (isGitNoIndexDiffWithChanges(args, error)) {
+      rawDiff = error.stdout;
+    } else {
+      throw error;
+    }
+  }
+
+  const trimmed = rawDiff.trim();
+  if (!trimmed || isBinaryDiffOutput(trimmed)) {
+    return '';
+  }
+
+  return trimmed;
+}
+
+function collectWorkingTreeDiff(gitRunner: GitRunner): string {
+  const sections: string[] = [];
+
+  const unstaged = gitRunner(['diff']).trim();
+  if (unstaged) {
+    sections.push(unstaged);
+  }
+
+  const staged = gitRunner(['diff', '--cached']).trim();
+  if (staged) {
+    sections.push(staged);
+  }
+
+  const untrackedRaw = gitRunner(['ls-files', '--others', '--exclude-standard']);
+  const untrackedFiles = untrackedRaw
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0);
+
+  for (const filePath of untrackedFiles) {
+    const fileDiff = runUntrackedFileDiff(gitRunner, filePath);
+    if (fileDiff) {
+      sections.push(fileDiff);
+    }
+  }
+
+  return sections.join('\n\n');
 }
 
 function tryResolveGitRef(gitRunner: GitRunner, args: string[]): string | null {
@@ -146,12 +223,31 @@ export function loadDiffInput(diffFilePath?: string, options: LoadDiffOptions = 
     return { source: diffFilePath, content };
   }
 
-  const gitArgs = unpushed ? ['diff', `${resolveUnpushedBaseRef(gitRunner)}...HEAD`] : ['diff'];
-  const source = unpushed ? `git ${gitArgs.join(' ')}` : 'git diff';
+  if (unpushed) {
+    const gitArgs = ['diff', `${resolveUnpushedBaseRef(gitRunner)}...HEAD`];
+    const source = `git ${gitArgs.join(' ')}`;
 
+    let content: string;
+    try {
+      content = gitRunner(gitArgs).trim();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(
+        `Failed to read '${source}'. Ensure you are inside a git repository or pass a diff file path. Details: ${message}`,
+      );
+    }
+
+    if (!content) {
+      throw new Error(`No committed, unpushed changes found from \`${source}\`.`);
+    }
+
+    return { source, content };
+  }
+
+  const source = 'git diff';
   let content: string;
   try {
-    content = gitRunner(gitArgs).trim();
+    content = collectWorkingTreeDiff(gitRunner);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     throw new Error(
@@ -161,9 +257,7 @@ export function loadDiffInput(diffFilePath?: string, options: LoadDiffOptions = 
 
   if (!content) {
     throw new Error(
-      unpushed
-        ? `No committed, unpushed changes found from \`${source}\`.`
-        : 'No unstaged changes found from `git diff`. Modify files, use `--unpushed` for committed changes, or pass a diff file (e.g. `npm run review -- samples/sample.diff`).',
+      'No unstaged, staged, or untracked changes found from `git diff`. Modify or add files, use `--unpushed` for committed changes, or pass a diff file (e.g. `npm run review -- samples/sample.diff`).',
     );
   }
 
@@ -269,7 +363,7 @@ function printHelp(): void {
       '',
       'Usage:',
       '  npm run review -- [path/to/file.diff]',
-      '  npm run review                         (reads unstaged `git diff`)',
+      '  npm run review                         (reads unstaged, staged, and untracked changes)',
       '  npm run review -- --unpushed           (reviews committed, unpushed changes)',
       '',
       'Options:',
