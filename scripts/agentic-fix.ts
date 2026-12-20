@@ -254,7 +254,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  const client = createGeminiClient();
+  const client = createGeminiClient(process.env.GEMINI_API_KEY ?? '');
   const contextFiles = ['package.json', 'tsconfig.json', 'eslint.config.mjs'].filter((f) =>
     existsSync(resolve(repoRoot, f)),
   );

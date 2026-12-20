@@ -73,12 +73,15 @@ jobs:
         if: |
           (steps.lint.outcome == 'failure' || steps.coverage.outcome == 'failure' || steps.test.outcome == 'failure' || steps.security.outcome == 'failure') &&
           github.event.pull_request.head.repo.fork == false &&
-          !startsWith(github.head_ref, 'agentic-fix/') &&
-          env.GEMINI_API_KEY != ''
+          !startsWith(github.head_ref, 'agentic-fix/')
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [ -z "${GEMINI_API_KEY:-}" ]; then
+            echo "GEMINI_API_KEY secret is not configured; skipping agentic remediation."
+            exit 0
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           npx tsx scripts/agentic-fix.ts \
