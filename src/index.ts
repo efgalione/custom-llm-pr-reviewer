@@ -1,0 +1,277 @@
+#!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { GoogleGenAI } from '@google/genai';
+import dotenv from 'dotenv';
+import { REVIEWER_CONFIG } from './config/reviewer.config.js';
+import {
+  parseAndValidateReview,
+  reviewResponseSchema,
+  type ReviewResult,
+} from './schemas/review.schema.js';
+
+export type GeminiClientLike = Pick<GoogleGenAI, 'models'>;
+
+export type GitRunner = (args: string[]) => string;
+
+export interface LoadedDiff {
+  source: string;
+  content: string;
+}
+
+export interface LoadDiffOptions {
+  unpushed?: boolean;
+  gitRunner?: GitRunner;
+}
+
+export interface ParsedCliArgs {
+  help: boolean;
+  unpushed: boolean;
+  diffFilePath?: string;
+}
+
+const MAX_GIT_BUFFER_BYTES = 10 * 1024 * 1024; // 10 MB
+
+function defaultGitRunner(args: string[]): string {
+  return execFileSync('git', args, {
+    encoding: 'utf8',
+    maxBuffer: MAX_GIT_BUFFER_BYTES,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+}
+
+function tryResolveGitRef(gitRunner: GitRunner, args: string[]): string | null {
+  try {
+    const ref = gitRunner(args).trim();
+    return ref.length > 0 ? ref : null;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveUnpushedBaseRef(gitRunner: GitRunner = defaultGitRunner): string {
+  const upstream = tryResolveGitRef(gitRunner, [
+    'rev-parse',
+    '--abbrev-ref',
+    '--symbolic-full-name',
+    '@{u}',
+  ]);
+  if (upstream) {
+    return upstream;
+  }
+
+  const originHead = tryResolveGitRef(gitRunner, [
+    'symbolic-ref',
+    '--short',
+    'refs/remotes/origin/HEAD',
+  ]);
+  if (originHead) {
+    return originHead;
+  }
+
+  for (const candidate of ['origin/main', 'origin/master']) {
+    const verified = tryResolveGitRef(gitRunner, ['rev-parse', '--verify', '--quiet', candidate]);
+    if (verified) {
+      return candidate;
+    }
+  }
+
+  throw new Error(
+    'Could not determine an upstream or remote base branch (tried @{u}, origin/HEAD, origin/main, origin/master). Configure an upstream branch or pass a diff file path.',
+  );
+}
+
+export function parseCliArgs(args: string[]): ParsedCliArgs {
+  let help = false;
+  let unpushed = false;
+  let diffFilePath: string | undefined;
+
+  for (const arg of args) {
+    if (arg === '-h' || arg === '--help') {
+      help = true;
+    } else if (arg === '--unpushed') {
+      unpushed = true;
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown option: ${arg}. Run with --help to see supported options.`);
+    } else if (diffFilePath === undefined) {
+      diffFilePath = arg;
+    } else {
+      throw new Error(`Unexpected extra argument: ${arg}. Pass at most one diff file path.`);
+    }
+  }
+
+  if (unpushed && diffFilePath !== undefined) {
+    throw new Error('Cannot combine --unpushed with a diff file path.');
+  }
+
+  return { help, unpushed, diffFilePath };
+}
+
+export function loadDiffInput(diffFilePath?: string, options: LoadDiffOptions = {}): LoadedDiff {
+  const { unpushed = false, gitRunner = defaultGitRunner } = options;
+
+  if (unpushed && diffFilePath) {
+    throw new Error('Cannot combine --unpushed with a diff file path.');
+  }
+
+  if (diffFilePath) {
+    const resolvedPath = resolve(diffFilePath);
+    if (!existsSync(resolvedPath)) {
+      throw new Error(`Diff file not found: ${resolvedPath}`);
+    }
+
+    const content = readFileSync(resolvedPath, 'utf8').trim();
+    if (!content) {
+      throw new Error(`Diff file is empty: ${resolvedPath}`);
+    }
+
+    return { source: diffFilePath, content };
+  }
+
+  const gitArgs = unpushed ? ['diff', `${resolveUnpushedBaseRef(gitRunner)}...HEAD`] : ['diff'];
+  const source = unpushed ? `git ${gitArgs.join(' ')}` : 'git diff';
+
+  let content: string;
+  try {
+    content = gitRunner(gitArgs).trim();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Failed to read '${source}'. Ensure you are inside a git repository or pass a diff file path. Details: ${message}`,
+    );
+  }
+
+  if (!content) {
+    throw new Error(
+      unpushed
+        ? `No committed, unpushed changes found from \`${source}\`.`
+        : 'No unstaged changes found from `git diff`. Modify files, use `--unpushed` for committed changes, or pass a diff file (e.g. `npm run review -- samples/sample.diff`).',
+    );
+  }
+
+  return { source, content };
+}
+
+export function buildReviewPrompt(diff: string): string {
+  return [
+    'Review the following git diff according to your instructions and return only the structured JSON object.',
+    '',
+    '```diff',
+    diff,
+    '```',
+  ].join('\n');
+}
+
+export function createGeminiClient(apiKey: string): GoogleGenAI {
+  if (!apiKey || apiKey.trim().length === 0) {
+    throw new Error(
+      'GEMINI_API_KEY is missing. Copy .env.example to .env and set your Gemini API key.',
+    );
+  }
+
+  return new GoogleGenAI({ apiKey: apiKey.trim() });
+}
+
+export async function reviewDiff(
+  diff: string,
+  client: GeminiClientLike,
+): Promise<ReviewResult> {
+  if (!diff || diff.trim().length === 0) {
+    throw new Error('Cannot review an empty diff.');
+  }
+
+  const response = await client.models.generateContent({
+    model: REVIEWER_CONFIG.model,
+    contents: buildReviewPrompt(diff),
+    config: {
+      systemInstruction: REVIEWER_CONFIG.systemInstruction,
+      temperature: REVIEWER_CONFIG.temperature,
+      responseMimeType: REVIEWER_CONFIG.responseMimeType,
+      responseSchema: reviewResponseSchema,
+    },
+  });
+
+  return parseAndValidateReview(response.text);
+}
+
+function printHelp(): void {
+  console.log(
+    [
+      'custom-llm-pr-reviewer - Automated PR diff reviewer powered by Gemini',
+      '',
+      'Usage:',
+      '  npm run review -- [path/to/file.diff]',
+      '  npm run review                         (reads unstaged `git diff`)',
+      '  npm run review -- --unpushed           (reviews committed, unpushed changes)',
+      '',
+      'Options:',
+      '  --unpushed    Diff committed changes not yet pushed to upstream (fallback: origin base)',
+      '  -h, --help    Show this help message',
+      '',
+      'Environment:',
+      '  GEMINI_API_KEY   Required API key from Google AI Studio',
+    ].join('\n'),
+  );
+}
+
+export async function main(args: string[] = process.argv.slice(2)): Promise<void> {
+  dotenv.config();
+
+  const parsed = parseCliArgs(args);
+
+  if (parsed.help) {
+    printHelp();
+    return;
+  }
+
+  const apiKey = process.env.GEMINI_API_KEY ?? '';
+
+  const diff = loadDiffInput(parsed.diffFilePath, { unpushed: parsed.unpushed });
+  const client = createGeminiClient(apiKey);
+
+  console.error(
+    `[pr-reviewer] Reviewing "${diff.source}" using ${REVIEWER_CONFIG.model} (temperature=${REVIEWER_CONFIG.temperature})...`,
+  );
+
+  const review = await reviewDiff(diff.content, client);
+  console.log(JSON.stringify(review, null, 2));
+}
+
+const isDirectExecution =
+  process.argv[1] !== undefined &&
+  resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+function redactSecrets(text: string): string {
+  return text.replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+}
+
+export function formatErrorMessage(error: unknown): string {
+  if (!(error instanceof Error)) {
+    return redactSecrets(String(error));
+  }
+
+  const parts = [redactSecrets(error.message)];
+  const cause = (error as { cause?: unknown }).cause;
+
+  if (cause instanceof Error) {
+    const code = (cause as { code?: unknown }).code;
+    const causeText =
+      typeof code === 'string' && code.length > 0
+        ? `${code}: ${cause.message}`
+        : cause.message;
+    parts.push(`(cause: ${redactSecrets(causeText)})`);
+  } else if (typeof cause === 'string' && cause.trim().length > 0) {
+    parts.push(`(cause: ${redactSecrets(cause)})`);
+  }
+
+  return parts.join(' ');
+}
+
+if (isDirectExecution) {
+  main().catch((error: unknown) => {
+    console.error(`[pr-reviewer] Error: ${formatErrorMessage(error)}`);
+    process.exitCode = 1;
+  });
+}

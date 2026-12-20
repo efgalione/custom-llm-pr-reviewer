@@ -1,0 +1,353 @@
+import { describe, expect, it, vi } from 'vitest';
+import { REVIEWER_CONFIG } from '../src/config/reviewer.config.js';
+import {
+  buildReviewPrompt,
+  formatErrorMessage,
+  loadDiffInput,
+  parseCliArgs,
+  resolveUnpushedBaseRef,
+  reviewDiff,
+  type GeminiClientLike,
+} from '../src/index.js';
+import {
+  ReviewSchema,
+  RISK_SEVERITIES,
+  parseAndValidateReview,
+  reviewJsonSchema,
+  reviewResponseSchema,
+  type ReviewResult,
+} from '../src/schemas/review.schema.js';
+
+function createMockClient(responseText: string | undefined): {
+  client: GeminiClientLike;
+  generateContent: ReturnType<typeof vi.fn>;
+} {
+  const generateContent = vi.fn().mockResolvedValue({ text: responseText });
+  return {
+    client: {
+      models: { generateContent } as unknown as GeminiClientLike['models'],
+    },
+    generateContent,
+  };
+}
+
+const VALID_REJECTED_REVIEW: ReviewResult = {
+  summary: 'Introduces SQL injection, hardcoded JWT fallback secret, and secret logging.',
+  risks: [
+    {
+      severity: 'CRITICAL',
+      description: 'findUserByEmail interpolates untrusted email directly into SQL query.',
+      suggestion: 'Restore parameterized query using $1 placeholder.',
+    },
+    {
+      severity: 'HIGH',
+      description: 'issueSessionToken logs the JWT secret in plaintext.',
+      suggestion: 'Remove the secret and full user object from logs.',
+    },
+    {
+      severity: 'LOW',
+      description: 'deactivateUser swallows all errors in an empty catch block.',
+      suggestion: 'Log the error with context before returning false or rethrow.',
+    },
+  ],
+  releaseNote: 'Adds discount calculation, session token issuing, and user deactivation helpers.',
+  approved: false,
+};
+
+const VALID_APPROVED_REVIEW: ReviewResult = {
+  summary: 'Refactors date formatting helper with clear types and no functional regressions.',
+  risks: [],
+  releaseNote: 'Improves date formatting utility readability and type safety.',
+  approved: true,
+};
+
+describe('REVIEWER_CONFIG', () => {
+  it('pins the expected Gemini model, temperature, and JSON mime type', () => {
+    expect(REVIEWER_CONFIG.model).toBe('gemini-2.5-flash');
+    expect(REVIEWER_CONFIG.temperature).toBe(0.1);
+    expect(REVIEWER_CONFIG.responseMimeType).toBe('application/json');
+    expect(REVIEWER_CONFIG.systemInstruction.length).toBeGreaterThan(100);
+  });
+});
+
+describe('Schema alignment', () => {
+  it('keeps ReviewSchema, reviewJsonSchema, and reviewResponseSchema keys synchronized', () => {
+    const zodKeys = Object.keys(ReviewSchema.shape).sort();
+    const jsonSchemaKeys = Object.keys(reviewJsonSchema.properties).sort();
+    const geminiSchemaKeys = Object.keys(reviewResponseSchema.properties ?? {}).sort();
+
+    expect(jsonSchemaKeys).toEqual(zodKeys);
+    expect(geminiSchemaKeys).toEqual(zodKeys);
+    expect([...reviewJsonSchema.required].sort()).toEqual(zodKeys);
+    expect([...(reviewResponseSchema.required ?? [])].sort()).toEqual(zodKeys);
+    expect(reviewJsonSchema.properties.risks.items.properties.severity.enum).toEqual([
+      ...RISK_SEVERITIES,
+    ]);
+  });
+});
+
+describe('parseAndValidateReview', () => {
+  it('parses and validates a valid rejected review payload', () => {
+    const result = parseAndValidateReview(JSON.stringify(VALID_REJECTED_REVIEW));
+    expect(result).toEqual(VALID_REJECTED_REVIEW);
+  });
+
+  it('parses and validates an approved review with no risks', () => {
+    const result = parseAndValidateReview(JSON.stringify(VALID_APPROVED_REVIEW));
+    expect(result).toEqual(VALID_APPROVED_REVIEW);
+  });
+
+  it('throws on undefined or blank response text', () => {
+    expect(() => parseAndValidateReview(undefined)).toThrow(/empty response/i);
+    expect(() => parseAndValidateReview('   \n  ')).toThrow(/empty response/i);
+  });
+
+  it('throws on invalid JSON (e.g. markdown-wrapped prose)', () => {
+    expect(() => parseAndValidateReview('```json\n{"approved": true}\n```')).toThrow(
+      /not valid JSON/i,
+    );
+  });
+
+  it('rejects invalid severity enum value', () => {
+    const invalid = {
+      ...VALID_REJECTED_REVIEW,
+      risks: [
+        {
+          severity: 'BLOCKER',
+          description: 'Invalid severity level.',
+          suggestion: 'Use one of LOW, MEDIUM, HIGH, CRITICAL.',
+        },
+      ],
+    };
+
+    expect(() => parseAndValidateReview(JSON.stringify(invalid))).toThrow(
+      /schema validation/i,
+    );
+  });
+
+  it('rejects missing required fields and wrong types', () => {
+    const invalid = {
+      summary: 'Missing releaseNote and wrong approved type.',
+      risks: [],
+      approved: 'yes',
+    };
+
+    expect(() => parseAndValidateReview(JSON.stringify(invalid))).toThrow(
+      /schema validation/i,
+    );
+  });
+
+  it('rejects unexpected extra keys due to strict schema', () => {
+    const withExtraKey = {
+      ...VALID_APPROVED_REVIEW,
+      extraField: 'unexpected',
+    };
+
+    expect(() => parseAndValidateReview(JSON.stringify(withExtraKey))).toThrow(
+      /schema validation/i,
+    );
+  });
+});
+
+describe('reviewDiff (mocked Gemini SDK)', () => {
+  it('calls models.generateContent with versioned config and responseSchema', async () => {
+    const sampleDiff = loadDiffInput('samples/sample.diff').content;
+    const { client, generateContent } = createMockClient(
+      JSON.stringify(VALID_REJECTED_REVIEW),
+    );
+
+    const result = await reviewDiff(sampleDiff, client);
+
+    expect(result).toEqual(VALID_REJECTED_REVIEW);
+    expect(generateContent).toHaveBeenCalledTimes(1);
+    expect(generateContent).toHaveBeenCalledWith({
+      model: REVIEWER_CONFIG.model,
+      contents: buildReviewPrompt(sampleDiff),
+      config: {
+        systemInstruction: REVIEWER_CONFIG.systemInstruction,
+        temperature: REVIEWER_CONFIG.temperature,
+        responseMimeType: REVIEWER_CONFIG.responseMimeType,
+        responseSchema: reviewResponseSchema,
+      },
+    });
+  });
+
+  it('throws when Gemini returns malformed data matching no schema', async () => {
+    const { client } = createMockClient(
+      JSON.stringify({ summary: 'Broken', risks: 'not-an-array' }),
+    );
+
+    await expect(reviewDiff('+const x = 1;', client)).rejects.toThrow(
+      /schema validation/i,
+    );
+  });
+
+  it('throws before calling Gemini if diff is empty', async () => {
+    const { client, generateContent } = createMockClient(
+      JSON.stringify(VALID_APPROVED_REVIEW),
+    );
+
+    await expect(reviewDiff('   ', client)).rejects.toThrow(/empty diff/i);
+    expect(generateContent).not.toHaveBeenCalled();
+  });
+});
+
+describe('parseCliArgs', () => {
+  it('parses default, file path, --unpushed, and --help flags', () => {
+    expect(parseCliArgs([])).toEqual({
+      help: false,
+      unpushed: false,
+      diffFilePath: undefined,
+    });
+    expect(parseCliArgs(['samples/sample.diff'])).toEqual({
+      help: false,
+      unpushed: false,
+      diffFilePath: 'samples/sample.diff',
+    });
+    expect(parseCliArgs(['--unpushed'])).toEqual({
+      help: false,
+      unpushed: true,
+      diffFilePath: undefined,
+    });
+    expect(parseCliArgs(['--help'])).toEqual({
+      help: true,
+      unpushed: false,
+      diffFilePath: undefined,
+    });
+    expect(parseCliArgs(['-h'])).toEqual({
+      help: true,
+      unpushed: false,
+      diffFilePath: undefined,
+    });
+  });
+
+  it('rejects combining --unpushed with a diff file path', () => {
+    expect(() => parseCliArgs(['--unpushed', 'samples/sample.diff'])).toThrow(
+      /Cannot combine --unpushed/i,
+    );
+  });
+
+  it('rejects unknown flags and extra positional arguments', () => {
+    expect(() => parseCliArgs(['--unknown'])).toThrow(/Unknown option/i);
+    expect(() => parseCliArgs(['a.diff', 'b.diff'])).toThrow(/Unexpected extra argument/i);
+  });
+});
+
+describe('resolveUnpushedBaseRef', () => {
+  it('prefers the configured upstream branch (@{u})', () => {
+    const gitRunner = vi.fn().mockReturnValue('origin/feat-init\n');
+
+    expect(resolveUnpushedBaseRef(gitRunner)).toBe('origin/feat-init');
+    expect(gitRunner).toHaveBeenCalledWith([
+      'rev-parse',
+      '--abbrev-ref',
+      '--symbolic-full-name',
+      '@{u}',
+    ]);
+  });
+
+  it('falls back to origin/HEAD when no upstream is configured', () => {
+    const gitRunner = vi.fn((args: string[]) => {
+      if (args.includes('@{u}')) {
+        throw new Error('no upstream');
+      }
+      if (args.includes('refs/remotes/origin/HEAD')) {
+        return 'origin/main\n';
+      }
+      throw new Error('unexpected call');
+    });
+
+    expect(resolveUnpushedBaseRef(gitRunner)).toBe('origin/main');
+  });
+
+  it('falls back to origin/main or origin/master when origin/HEAD is absent', () => {
+    const gitRunner = vi.fn((args: string[]) => {
+      if (args.includes('origin/master')) {
+        return 'abc123\n';
+      }
+      throw new Error('not found');
+    });
+
+    expect(resolveUnpushedBaseRef(gitRunner)).toBe('origin/master');
+  });
+
+  it('throws a clear error when no upstream or remote base ref exists', () => {
+    const gitRunner = vi.fn(() => {
+      throw new Error('not found');
+    });
+
+    expect(() => resolveUnpushedBaseRef(gitRunner)).toThrow(
+      /Could not determine an upstream or remote base branch/i,
+    );
+  });
+});
+
+describe('loadDiffInput', () => {
+  it('reads an existing diff file', () => {
+    const loaded = loadDiffInput('samples/sample.diff');
+    expect(loaded.source).toBe('samples/sample.diff');
+    expect(loaded.content).toContain('diff --git');
+  });
+
+  it('throws a clear error when the diff file does not exist', () => {
+    expect(() => loadDiffInput('samples/does-not-exist.diff')).toThrow(
+      /Diff file not found/i,
+    );
+  });
+
+  it('loads committed unpushed changes via resolved upstream merge-base diff', () => {
+    const gitRunner = vi.fn((args: string[]) => {
+      if (args[0] === 'rev-parse') {
+        return 'origin/feat-init\n';
+      }
+      if (args[0] === 'diff' && args[1] === 'origin/feat-init...HEAD') {
+        return 'diff --git a/src/a.ts b/src/a.ts\n+export const ok = true;\n';
+      }
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    });
+
+    const loaded = loadDiffInput(undefined, { unpushed: true, gitRunner });
+
+    expect(loaded.source).toBe('git diff origin/feat-init...HEAD');
+    expect(loaded.content).toContain('export const ok = true;');
+  });
+
+  it('throws a clear error when there are no unpushed commits', () => {
+    const gitRunner = vi.fn((args: string[]) => {
+      if (args[0] === 'rev-parse') {
+        return 'origin/main\n';
+      }
+      return '';
+    });
+
+    expect(() => loadDiffInput(undefined, { unpushed: true, gitRunner })).toThrow(
+      /No committed, unpushed changes found/i,
+    );
+  });
+
+  it('rejects combining unpushed option with a diff file path', () => {
+    expect(() => loadDiffInput('samples/sample.diff', { unpushed: true })).toThrow(
+      /Cannot combine --unpushed/i,
+    );
+  });
+});
+
+describe('formatErrorMessage', () => {
+  it('unwraps nested error causes with error codes and redacts API keys', () => {
+    const cause = Object.assign(
+      new Error('getaddrinfo ENOTFOUND generativelanguage.googleapis.com?key=AIzaSecret123'),
+      { code: 'ENOTFOUND' },
+    );
+    const wrapped = new TypeError('fetch failed', { cause });
+
+    const formatted = formatErrorMessage(wrapped);
+    expect(formatted).toContain('fetch failed');
+    expect(formatted).toContain('ENOTFOUND');
+    expect(formatted).toContain('[REDACTED]');
+    expect(formatted).not.toContain('AIzaSecret123');
+  });
+
+  it('handles non-Error values cleanly', () => {
+    expect(formatErrorMessage('plain failure')).toBe('plain failure');
+  });
+});
