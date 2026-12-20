@@ -79,12 +79,16 @@ npm run review -- --unpushed
 
 # 6. Run in dev mode or display CLI help
 npm run dev -- --help
+
+# 7. Run the live LLM evaluation suite (requires GEMINI_API_KEY)
+npm run eval
 ```
 
-> **Tip:** Status logs go to `stderr` and pure JSON goes to `stdout`, making it easy to pipe into tools like `jq`:
+> **Tip:** Status logs, token/latency metrics, and large-diff warnings go to `stderr` while pure JSON goes to `stdout`, making it easy to pipe into tools like `jq`:
 > ```bash
 > npm run review -- samples/sample.diff | jq '.approved'
 > ```
+> By default, diffs larger than `120000` characters are rejected before calling Gemini; override via `PR_REVIEWER_MAX_DIFF_CHARS=<number>`.
 
 ### Troubleshooting: TLS Certificate Error (`UNABLE_TO_GET_ISSUER_CERT_LOCALLY`)
 

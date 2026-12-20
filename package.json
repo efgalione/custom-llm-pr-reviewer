@@ -12,7 +12,8 @@
     "start": "node dist/index.js",
     "test": "vitest run",
     "test:watch": "vitest",
-    "review": "tsx src/index.ts"
+    "review": "tsx src/index.ts",
+    "eval": "tsx evals/evaluate.ts"
   },
   "engines": {
     "node": ">=20.0.0"

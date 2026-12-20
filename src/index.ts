@@ -32,7 +32,23 @@ export interface ParsedCliArgs {
   diffFilePath?: string;
 }
 
+export interface ReviewMetrics {
+  durationMs: number;
+  diffChars: number;
+  estimatedInputTokens: number;
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  totalTokenCount?: number;
+}
+
+export interface ReviewDiffOptions {
+  maxDiffChars?: number;
+  onMetrics?: (metrics: ReviewMetrics) => void;
+}
+
 const MAX_GIT_BUFFER_BYTES = 10 * 1024 * 1024; // 10 MB
+export const DEFAULT_MAX_DIFF_CHARS = 120_000;
+export const LARGE_DIFF_WARN_CHARS = 48_000;
 
 function defaultGitRunner(args: string[]): string {
   return execFileSync('git', args, {
@@ -174,14 +190,44 @@ export function createGeminiClient(apiKey: string): GoogleGenAI {
   return new GoogleGenAI({ apiKey: apiKey.trim() });
 }
 
+export function estimateTokenCount(text: string): number {
+  return Math.ceil(text.length / 4);
+}
+
+export function resolveMaxDiffChars(envValue: string | undefined = process.env.PR_REVIEWER_MAX_DIFF_CHARS): number {
+  if (!envValue || envValue.trim().length === 0) {
+    return DEFAULT_MAX_DIFF_CHARS;
+  }
+
+  const parsed = Number(envValue);
+  if (!Number.isInteger(parsed) || parsed <= 0) {
+    throw new Error(
+      `Invalid PR_REVIEWER_MAX_DIFF_CHARS value "${envValue}". Expected a positive integer.`,
+    );
+  }
+
+  return parsed;
+}
+
 export async function reviewDiff(
   diff: string,
   client: GeminiClientLike,
+  options: ReviewDiffOptions = {},
 ): Promise<ReviewResult> {
   if (!diff || diff.trim().length === 0) {
     throw new Error('Cannot review an empty diff.');
   }
 
+  const maxDiffChars = options.maxDiffChars ?? resolveMaxDiffChars();
+  const estimatedInputTokens = estimateTokenCount(diff);
+
+  if (diff.length > maxDiffChars) {
+    throw new Error(
+      `Diff size (${diff.length} chars, ~${estimatedInputTokens} tokens) exceeds limit of ${maxDiffChars} chars. Split the diff or set PR_REVIEWER_MAX_DIFF_CHARS to override.`,
+    );
+  }
+
+  const startedAt = Date.now();
   const response = await client.models.generateContent({
     model: REVIEWER_CONFIG.model,
     contents: buildReviewPrompt(diff),
@@ -191,6 +237,26 @@ export async function reviewDiff(
       responseMimeType: REVIEWER_CONFIG.responseMimeType,
       responseSchema: reviewResponseSchema,
     },
+  });
+  const durationMs = Date.now() - startedAt;
+
+  const usage = (
+    response as {
+      usageMetadata?: {
+        promptTokenCount?: number;
+        candidatesTokenCount?: number;
+        totalTokenCount?: number;
+      };
+    }
+  ).usageMetadata;
+
+  options.onMetrics?.({
+    durationMs,
+    diffChars: diff.length,
+    estimatedInputTokens,
+    promptTokenCount: usage?.promptTokenCount,
+    candidatesTokenCount: usage?.candidatesTokenCount,
+    totalTokenCount: usage?.totalTokenCount,
   });
 
   return parseAndValidateReview(response.text);
@@ -231,11 +297,29 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<void
   const diff = loadDiffInput(parsed.diffFilePath, { unpushed: parsed.unpushed });
   const client = createGeminiClient(apiKey);
 
+  const maxDiffChars = resolveMaxDiffChars();
+  const estimatedTokens = estimateTokenCount(diff.content);
+
   console.error(
-    `[pr-reviewer] Reviewing "${diff.source}" using ${REVIEWER_CONFIG.model} (temperature=${REVIEWER_CONFIG.temperature})...`,
+    `[pr-reviewer] Reviewing "${diff.source}" (${diff.content.length} chars, ~${estimatedTokens} tokens) using ${REVIEWER_CONFIG.model} (temperature=${REVIEWER_CONFIG.temperature})...`,
   );
 
-  const review = await reviewDiff(diff.content, client);
+  if (diff.content.length > LARGE_DIFF_WARN_CHARS) {
+    console.error(
+      `[pr-reviewer] Warning: Large diff (${diff.content.length} chars > ${LARGE_DIFF_WARN_CHARS}) may degrade review recall; consider reviewing smaller slices.`,
+    );
+  }
+
+  const review = await reviewDiff(diff.content, client, {
+    maxDiffChars,
+    onMetrics: (metrics) => {
+      const tokenSummary =
+        metrics.totalTokenCount !== undefined
+          ? `prompt=${metrics.promptTokenCount ?? '?'}, output=${metrics.candidatesTokenCount ?? '?'}, total=${metrics.totalTokenCount}`
+          : `estimated_input=~${metrics.estimatedInputTokens}`;
+      console.error(`[pr-reviewer] Completed in ${metrics.durationMs}ms (${tokenSummary}).`);
+    },
+  });
   console.log(JSON.stringify(review, null, 2));
 }
 
