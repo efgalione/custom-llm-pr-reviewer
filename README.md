@@ -71,16 +71,19 @@ npm run build
 # 3. Review the included sample diff
 npm run review -- samples/sample.diff
 
-# 4. Review current unstaged git changes (`git diff`)
+# 4. Review current working tree changes (unstaged, staged, and untracked; lockfiles excluded by default)
 npm run review
 
 # 5. Review committed, unpushed changes (falls back to origin base branch)
 npm run review -- --unpushed
 
-# 6. Run in dev mode or display CLI help
+# 6. Include lockfiles (package-lock.json, yarn.lock, pnpm-lock.yaml, npm-shrinkwrap.json)
+npm run review -- --include-lockfiles
+
+# 7. Run in dev mode or display CLI help
 npm run dev -- --help
 
-# 7. Run the live LLM evaluation suite (requires GEMINI_API_KEY)
+# 8. Run the live LLM evaluation suite (requires GEMINI_API_KEY)
 npm run eval
 ```
 

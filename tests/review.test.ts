@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { REVIEWER_CONFIG } from '../src/config/reviewer.config.js';
 import {
   DEFAULT_MAX_DIFF_CHARS,
+  LOCKFILE_EXCLUDE_PATHSPECS,
   buildReviewPrompt,
   estimateTokenCount,
   formatErrorMessage,
@@ -197,37 +198,57 @@ describe('reviewDiff (mocked Gemini SDK)', () => {
 });
 
 describe('parseCliArgs', () => {
-  it('parses default, file path, --unpushed, and --help flags', () => {
+  it('parses default, file path, --unpushed, --include-lockfiles, and --help flags', () => {
     expect(parseCliArgs([])).toEqual({
       help: false,
       unpushed: false,
+      includeLockfiles: false,
       diffFilePath: undefined,
     });
     expect(parseCliArgs(['samples/sample.diff'])).toEqual({
       help: false,
       unpushed: false,
+      includeLockfiles: false,
       diffFilePath: 'samples/sample.diff',
     });
     expect(parseCliArgs(['--unpushed'])).toEqual({
       help: false,
       unpushed: true,
+      includeLockfiles: false,
+      diffFilePath: undefined,
+    });
+    expect(parseCliArgs(['--include-lockfiles'])).toEqual({
+      help: false,
+      unpushed: false,
+      includeLockfiles: true,
+      diffFilePath: undefined,
+    });
+    expect(parseCliArgs(['--unpushed', '--include-lockfiles'])).toEqual({
+      help: false,
+      unpushed: true,
+      includeLockfiles: true,
       diffFilePath: undefined,
     });
     expect(parseCliArgs(['--help'])).toEqual({
       help: true,
       unpushed: false,
+      includeLockfiles: false,
       diffFilePath: undefined,
     });
     expect(parseCliArgs(['-h'])).toEqual({
       help: true,
       unpushed: false,
+      includeLockfiles: false,
       diffFilePath: undefined,
     });
   });
 
-  it('rejects combining --unpushed with a diff file path', () => {
+  it('rejects combining --unpushed or --include-lockfiles with a diff file path', () => {
     expect(() => parseCliArgs(['--unpushed', 'samples/sample.diff'])).toThrow(
       /Cannot combine --unpushed/i,
+    );
+    expect(() => parseCliArgs(['--include-lockfiles', 'samples/sample.diff'])).toThrow(
+      /Cannot combine --include-lockfiles/i,
     );
   });
 
@@ -329,15 +350,18 @@ describe('loadDiffInput', () => {
     );
   });
 
-  it('rejects combining unpushed option with a diff file path', () => {
+  it('rejects combining unpushed or includeLockfiles option with a diff file path', () => {
     expect(() => loadDiffInput('samples/sample.diff', { unpushed: true })).toThrow(
       /Cannot combine --unpushed/i,
     );
+    expect(() => loadDiffInput('samples/sample.diff', { includeLockfiles: true })).toThrow(
+      /Cannot combine --include-lockfiles/i,
+    );
   });
 
-  it('loads only unstaged changes in default mode', () => {
+  it('loads only unstaged changes in default mode and excludes lockfiles by default', () => {
     const gitRunner = vi.fn((args: string[]) => {
-      if (args.length === 1 && args[0] === 'diff') {
+      if (args[0] === 'diff' && args[1] === '--') {
         return 'diff --git a/src/unstaged.ts b/src/unstaged.ts\n+export const unstaged = 1;\n';
       }
       if (args[0] === 'diff' && args[1] === '--cached') {
@@ -353,11 +377,25 @@ describe('loadDiffInput', () => {
 
     expect(loaded.source).toBe('git diff');
     expect(loaded.content).toContain('export const unstaged = 1;');
+    expect(gitRunner).toHaveBeenCalledWith(['diff', '--', ...LOCKFILE_EXCLUDE_PATHSPECS]);
+    expect(gitRunner).toHaveBeenCalledWith([
+      'diff',
+      '--cached',
+      '--',
+      ...LOCKFILE_EXCLUDE_PATHSPECS,
+    ]);
+    expect(gitRunner).toHaveBeenCalledWith([
+      'ls-files',
+      '--others',
+      '--exclude-standard',
+      '--',
+      ...LOCKFILE_EXCLUDE_PATHSPECS,
+    ]);
   });
 
   it('loads only staged changes in default mode', () => {
     const gitRunner = vi.fn((args: string[]) => {
-      if (args.length === 1 && args[0] === 'diff') {
+      if (args[0] === 'diff' && args[1] === '--') {
         return '';
       }
       if (args[0] === 'diff' && args[1] === '--cached') {
@@ -377,7 +415,7 @@ describe('loadDiffInput', () => {
 
   it('loads only untracked files in default mode, handling --no-index exit code 1 and skipping binary/empty files', () => {
     const gitRunner = vi.fn((args: string[]) => {
-      if (args.length === 1 && args[0] === 'diff') {
+      if (args[0] === 'diff' && args[1] === '--') {
         return '';
       }
       if (args[0] === 'diff' && args[1] === '--cached') {
@@ -412,13 +450,19 @@ describe('loadDiffInput', () => {
     expect(loaded.source).toBe('git diff');
     expect(loaded.content).toContain('export const created = true;');
     expect(loaded.content).not.toContain('logo.png');
-    expect(gitRunner).toHaveBeenCalledWith(['ls-files', '--others', '--exclude-standard']);
+    expect(gitRunner).toHaveBeenCalledWith([
+      'ls-files',
+      '--others',
+      '--exclude-standard',
+      '--',
+      ...LOCKFILE_EXCLUDE_PATHSPECS,
+    ]);
     expect(gitRunner).toHaveBeenCalledWith(['diff', '--no-index', '--', '/dev/null', 'src/new.ts']);
   });
 
   it('combines unstaged, staged, and untracked changes into a single LoadedDiff', () => {
     const gitRunner = vi.fn((args: string[]) => {
-      if (args.length === 1 && args[0] === 'diff') {
+      if (args[0] === 'diff' && args[1] === '--') {
         return 'diff --git a/src/a.ts b/src/a.ts\n+const a = 1;\n';
       }
       if (args[0] === 'diff' && args[1] === '--cached') {
@@ -441,9 +485,9 @@ describe('loadDiffInput', () => {
     expect(loaded.content).toContain('const c = 3;');
   });
 
-  it('throws a descriptive error when there are no unstaged, staged, or untracked changes', () => {
+  it('throws a descriptive error mentioning --include-lockfiles when no changes remain after exclusion', () => {
     const gitRunner = vi.fn((args: string[]) => {
-      if (args.length === 1 && args[0] === 'diff') {
+      if (args[0] === 'diff' && args[1] === '--') {
         return '';
       }
       if (args[0] === 'diff' && args[1] === '--cached') {
@@ -456,8 +500,49 @@ describe('loadDiffInput', () => {
     });
 
     expect(() => loadDiffInput(undefined, { gitRunner })).toThrow(
-      /No unstaged, staged, or untracked changes found/i,
+      /No unstaged, staged, or untracked changes found.*--include-lockfiles/i,
     );
+  });
+
+  it('includes lockfiles in default and --unpushed modes when includeLockfiles is true', () => {
+    const defaultRunner = vi.fn((args: string[]) => {
+      if (args.length === 1 && args[0] === 'diff') {
+        return 'diff --git a/package-lock.json b/package-lock.json\n+  "version": "1.0.1"\n';
+      }
+      if (args.length === 2 && args[0] === 'diff' && args[1] === '--cached') {
+        return '';
+      }
+      if (args.length === 3 && args[0] === 'ls-files') {
+        return '';
+      }
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    });
+
+    const defaultLoaded = loadDiffInput(undefined, {
+      includeLockfiles: true,
+      gitRunner: defaultRunner,
+    });
+    expect(defaultLoaded.content).toContain('package-lock.json');
+    expect(defaultRunner).toHaveBeenCalledWith(['diff']);
+
+    const unpushedRunner = vi.fn((args: string[]) => {
+      if (args[0] === 'rev-parse') {
+        return 'origin/main\n';
+      }
+      if (args.length === 2 && args[0] === 'diff' && args[1] === 'origin/main...HEAD') {
+        return 'diff --git a/yarn.lock b/yarn.lock\n+pkg@1.0.0\n';
+      }
+      throw new Error(`Unexpected git args: ${args.join(' ')}`);
+    });
+
+    const unpushedLoaded = loadDiffInput(undefined, {
+      unpushed: true,
+      includeLockfiles: true,
+      gitRunner: unpushedRunner,
+    });
+    expect(unpushedLoaded.source).toBe('git diff origin/main...HEAD');
+    expect(unpushedLoaded.content).toContain('yarn.lock');
+    expect(unpushedRunner).toHaveBeenCalledWith(['diff', 'origin/main...HEAD']);
   });
 });
 
