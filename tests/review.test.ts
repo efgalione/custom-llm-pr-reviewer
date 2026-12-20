@@ -1,13 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
 import { REVIEWER_CONFIG } from '../src/config/reviewer.config.js';
 import {
+  DEFAULT_MAX_DIFF_CHARS,
   buildReviewPrompt,
+  estimateTokenCount,
   formatErrorMessage,
   loadDiffInput,
   parseCliArgs,
+  resolveMaxDiffChars,
   resolveUnpushedBaseRef,
   reviewDiff,
   type GeminiClientLike,
+  type ReviewMetrics,
 } from '../src/index.js';
 import {
   ReviewSchema,
@@ -349,5 +353,56 @@ describe('formatErrorMessage', () => {
 
   it('handles non-Error values cleanly', () => {
     expect(formatErrorMessage('plain failure')).toBe('plain failure');
+  });
+});
+
+describe('Diff size guardrail and telemetry', () => {
+  it('estimates tokens and resolves max diff chars from defaults or env', () => {
+    expect(estimateTokenCount('12345678')).toBe(2);
+    expect(resolveMaxDiffChars(undefined)).toBe(DEFAULT_MAX_DIFF_CHARS);
+    expect(resolveMaxDiffChars('5000')).toBe(5000);
+    expect(() => resolveMaxDiffChars('0')).toThrow(/Invalid PR_REVIEWER_MAX_DIFF_CHARS/i);
+    expect(() => resolveMaxDiffChars('abc')).toThrow(/Invalid PR_REVIEWER_MAX_DIFF_CHARS/i);
+  });
+
+  it('rejects oversized diffs before calling Gemini', async () => {
+    const { client, generateContent } = createMockClient(
+      JSON.stringify(VALID_APPROVED_REVIEW),
+    );
+
+    await expect(
+      reviewDiff('+const a = 1234567890;', client, { maxDiffChars: 10 }),
+    ).rejects.toThrow(/exceeds limit of 10 chars/i);
+    expect(generateContent).not.toHaveBeenCalled();
+  });
+
+  it('emits duration and usageMetadata metrics via onMetrics', async () => {
+    const generateContent = vi.fn().mockResolvedValue({
+      text: JSON.stringify(VALID_APPROVED_REVIEW),
+      usageMetadata: {
+        promptTokenCount: 120,
+        candidatesTokenCount: 45,
+        totalTokenCount: 165,
+      },
+    });
+    const client = {
+      models: { generateContent } as unknown as GeminiClientLike['models'],
+    };
+
+    let captured: ReviewMetrics | undefined;
+    const result = await reviewDiff('+const ok = true;', client, {
+      onMetrics: (metrics) => {
+        captured = metrics;
+      },
+    });
+
+    expect(result).toEqual(VALID_APPROVED_REVIEW);
+    expect(captured).toBeDefined();
+    expect(captured?.diffChars).toBe('+const ok = true;'.length);
+    expect(captured?.estimatedInputTokens).toBe(5);
+    expect(captured?.promptTokenCount).toBe(120);
+    expect(captured?.candidatesTokenCount).toBe(45);
+    expect(captured?.totalTokenCount).toBe(165);
+    expect(captured?.durationMs).toBeGreaterThanOrEqual(0);
   });
 });
