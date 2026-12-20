@@ -149,6 +149,17 @@ export NODE_EXTRA_CA_CERTS="/etc/ssl/cert.pem"
 }
 ```
 
+## Agentic PR Checks Workflow
+
+Pull requests run [agentic-pr-checks.yml](.github/workflows/agentic-pr-checks.yml), which executes:
+
+- `npm run lint` (ESLint)
+- `npm run coverage` (Vitest V8 coverage)
+- `npm test` (Vitest unit tests)
+- `npm run security` (`npm audit --omit=dev --audit-level=high`)
+
+If any check fails on a same-repository PR (and `GEMINI_API_KEY` is configured in repository secrets), `scripts/agentic-fix.ts` analyzes the failure logs with Gemini, applies minimal fixes, re-runs all checks, and opens a separate remediation PR targeting the analyzed PR's branch (`agentic-fix/pr-<number>`). Remediation PRs are **never auto-merged**, and forked PRs or `agentic-fix/` branches skip remediation to prevent loops.
+
 ## Credits
 
 This project was **powered by Antigravity** (created at no cost).
