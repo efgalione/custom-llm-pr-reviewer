@@ -7,19 +7,23 @@ Defines the local CLI workflow that accepts a diff file or reads live git change
 ## Requirements
 
 ### Requirement: Diff Input Loading
-The CLI SHALL accept an optional diff file path as its first positional argument, and when omitted SHALL read unstaged repository changes from `git diff`.
+The CLI SHALL accept an optional `.diff` file path, or otherwise collect unstaged (`git diff`), staged (`git diff --cached`), and non-ignored untracked changes (`git ls-files --others --exclude-standard`) into one combined diff. Live git diff modes (default and `--unpushed`) SHALL exclude lockfiles by default unless `--include-lockfiles` is passed.
 
 #### Scenario: Reviewing a diff file argument
 - **WHEN** the user runs the CLI with a path to a readable, non-empty `.diff` file
-- **THEN** the CLI reads that file content as the review input
+- **THEN** the CLI reads that file content as the review input without applying lockfile exclusions
 
-#### Scenario: Defaulting to live git diff
-- **WHEN** the user runs the CLI without a file path inside a git repository with unstaged changes
-- **THEN** the CLI executes `git diff` and uses its output as the review input
+#### Scenario: Defaulting to live git working tree diff
+- **WHEN** the user runs the CLI without a file path or `--unpushed` inside a git repository with unstaged, staged, or untracked changes
+- **THEN** the CLI combines diffs from `git diff`, `git diff --cached`, and non-empty, non-binary untracked files from `git ls-files --others --exclude-standard` (excluding lockfiles by default) as the review input
+
+#### Scenario: Including lockfiles explicitly
+- **WHEN** the user passes `--include-lockfiles` (alone or with `--unpushed`)
+- **THEN** the CLI omits the lockfile exclude pathspecs and includes lockfile changes in the git diff
 
 #### Scenario: Missing or empty diff input
-- **WHEN** the specified diff file does not exist, is empty, or `git diff` returns no changes
-- **THEN** the CLI terminates with a non-zero exit code and writes a descriptive error message to `stderr`
+- **WHEN** the specified diff file does not exist, is empty, or the working tree has no unstaged, staged, or non-binary untracked changes after lockfile exclusion
+- **THEN** the CLI terminates with a non-zero exit code and writes a descriptive error message to `stderr` (mentioning `--include-lockfiles` when lockfiles were excluded)
 
 ### Requirement: Versioned Reviewer Configuration
 The system SHALL send every review request using a versioned configuration pinning model `gemini-2.5-flash`, `temperature` `0.1`, JSON output MIME type, and a strict Senior Code Reviewer system instruction.
@@ -58,7 +62,7 @@ The CLI SHALL support `--unpushed` to diff committed, unpushed changes against t
 - **THEN** the CLI checks `origin/HEAD`, `origin/main`, and `origin/master` in order and diffs `<base>...HEAD`
 
 #### Scenario: Invalid CLI flag combinations
-- **WHEN** the user combines `--unpushed` with a diff file path, passes an unknown flag, or passes more than one positional file path
+- **WHEN** the user combines `--unpushed` or `--include-lockfiles` with a diff file path, passes an unknown flag, or passes more than one positional file path
 - **THEN** the CLI exits with a non-zero status code and writes a clear error message to `stderr`
 
 #### Scenario: No unpushed changes or remote base found
