@@ -453,7 +453,7 @@ const isDirectExecution =
   resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 function redactSecrets(text: string): string {
-  return text.replace(/([?&]key=)[^&\s]+/gi, '$1[REDACTED]');
+  return text.replace(/([?&](?:key|api_key|token|secret)=)[^&\s]+/gi, '$1[REDACTED]');
 }
 
 export function formatErrorMessage(error: unknown): string {
