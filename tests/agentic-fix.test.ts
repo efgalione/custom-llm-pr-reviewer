@@ -1,6 +1,8 @@
+import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildRemediationBranchName,
+  collectContextFiles,
   createOrUpdateRemediationPr,
   parseAgenticFixArgs,
 } from '../scripts/agentic-fix.js';
@@ -99,5 +101,33 @@ describe('createOrUpdateRemediationPr', () => {
 
     const prCreateCall = calls.find((c) => c.bin === 'gh' && c.args[1] === 'create');
     expect(prCreateCall).toBeUndefined();
+  });
+});
+
+describe('collectContextFiles', () => {
+  it('includes base configs, PR-changed files, and failure-referenced files without unsafe paths', () => {
+    const repoRoot = resolve(import.meta.dirname, '..');
+    const execFile = vi.fn(() => 'src/index.ts\n.env\n../outside.ts\n');
+
+    const files = collectContextFiles(
+      repoRoot,
+      [
+        {
+          check: 'test',
+          command: 'npm test',
+          output:
+            'FAIL tests/review.test.ts > formatErrorMessage\n ❯ tests/review.test.ts:563:23\nmissing src/non-existent.ts',
+        },
+      ],
+      execFile,
+    );
+
+    expect(files).toContain('package.json');
+    expect(files).toContain('tsconfig.json');
+    expect(files).toContain('src/index.ts');
+    expect(files).toContain('tests/review.test.ts');
+    expect(files).not.toContain('.env');
+    expect(files).not.toContain('../outside.ts');
+    expect(files).not.toContain('src/non-existent.ts');
   });
 });
