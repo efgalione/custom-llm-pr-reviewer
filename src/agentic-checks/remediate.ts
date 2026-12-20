@@ -4,13 +4,24 @@ import { Type, type Schema } from '@google/genai';
 import { z } from 'zod';
 import type { GeminiClientLike } from '../index.js';
 
+export const ReplacementHunkSchema = z
+  .object({
+    search: z.string().min(1, 'Search snippet cannot be empty'),
+    replace: z.string(),
+  })
+  .strict();
+
 export const FileEditSchema = z
   .object({
     path: z.string().trim().min(1, 'File path cannot be empty'),
-    content: z.string(),
+    content: z.string().optional(),
+    replacements: z.array(ReplacementHunkSchema).min(1).optional(),
     reason: z.string().trim().min(1, 'Edit reason cannot be empty'),
   })
-  .strict();
+  .strict()
+  .refine((edit) => edit.content !== undefined || (edit.replacements?.length ?? 0) > 0, {
+    message: 'Each edit must provide either content or replacements.',
+  });
 
 export const RemediationPlanSchema = z
   .object({
@@ -19,6 +30,7 @@ export const RemediationPlanSchema = z
   })
   .strict();
 
+export type ReplacementHunk = z.infer<typeof ReplacementHunkSchema>;
 export type FileEdit = z.infer<typeof FileEditSchema>;
 export type RemediationPlan = z.infer<typeof RemediationPlanSchema>;
 
@@ -33,19 +45,40 @@ export const remediationResponseSchema: Schema = {
     },
     edits: {
       type: Type.ARRAY,
-      description: 'Minimal file replacements needed to resolve the failing checks.',
+      description: 'Minimal file edits needed to resolve the failing checks.',
       items: {
         type: Type.OBJECT,
-        required: ['path', 'content', 'reason'],
-        propertyOrdering: ['path', 'content', 'reason'],
+        required: ['path', 'reason'],
+        propertyOrdering: ['path', 'replacements', 'content', 'reason'],
         properties: {
           path: {
             type: Type.STRING,
             description: 'Repository-relative POSIX path to the file to update.',
           },
+          replacements: {
+            type: Type.ARRAY,
+            description:
+              'Preferred for existing files: exact search-and-replace snippets to apply in order.',
+            items: {
+              type: Type.OBJECT,
+              required: ['search', 'replace'],
+              propertyOrdering: ['search', 'replace'],
+              properties: {
+                search: {
+                  type: Type.STRING,
+                  description: 'Exact existing snippet from the file to match.',
+                },
+                replace: {
+                  type: Type.STRING,
+                  description: 'Replacement snippet.',
+                },
+              },
+            },
+          },
           content: {
             type: Type.STRING,
-            description: 'Complete updated contents of the file.',
+            description:
+              'Complete updated contents of the file (only use for new files or small files when replacements are not practical).',
           },
           reason: {
             type: Type.STRING,
@@ -160,7 +193,8 @@ export function buildRemediationPrompt(
     'You are a Senior Software Engineer fixing failing CI checks in a TypeScript/Node.js repository.',
     'Analyze the failing check outputs below and produce the minimal file edits needed to make all checks pass.',
     'Rules:',
-    '- Return valid JSON matching the schema with repo-relative paths and complete updated file contents.',
+    '- Return valid JSON matching the schema with repo-relative paths.',
+    '- For existing files, prefer `replacements` (exact `search` and `replace` snippets) so unrelated lines and regex escapes remain untouched; only use `content` for new files.',
     '- NEVER modify `.env*`, `.git/`, `.github/workflows/`, `node_modules/`, or `dist/`.',
     '- Keep edits minimal, preserve existing behavior and strict ESM TypeScript conventions (`.js` extensions on relative imports).',
     '- If the failure cannot be fixed safely via code/config edits, return an empty `edits` array and explain why in `summary`.',
@@ -232,18 +266,35 @@ export async function runRemediation(options: RemediationOptions): Promise<Remed
     };
   }
 
-  // Validate every path before writing any file (fail-closed).
-  const resolvedEdits = plan.edits.map((edit) => ({
-    edit,
-    resolvedPath: assertSafeRepoPath(repoRoot, edit.path),
-  }));
+  // Validate every path and prepare final file contents before writing any file (fail-closed).
+  const preparedEdits = plan.edits.map((edit) => {
+    const resolvedPath = assertSafeRepoPath(repoRoot, edit.path);
+    let nextContent: string;
 
-  for (const { edit, resolvedPath } of resolvedEdits) {
+    if (edit.replacements && edit.replacements.length > 0) {
+      let current = readFileSync(resolvedPath, 'utf8');
+      for (const hunk of edit.replacements) {
+        if (!current.includes(hunk.search)) {
+          throw new Error(`Search snippet not found in ${edit.path}`);
+        }
+        current = current.replace(hunk.search, () => hunk.replace);
+      }
+      nextContent = current;
+    } else if (edit.content !== undefined) {
+      nextContent = edit.content;
+    } else {
+      throw new Error(`Edit for ${edit.path} has neither replacements nor content.`);
+    }
+
+    return { edit, resolvedPath, nextContent };
+  });
+
+  for (const { resolvedPath, nextContent } of preparedEdits) {
     mkdirSync(dirname(resolvedPath), { recursive: true });
-    writeFileSync(resolvedPath, edit.content, 'utf8');
+    writeFileSync(resolvedPath, nextContent, 'utf8');
   }
 
-  const modifiedFiles = resolvedEdits.map(({ edit }) => edit.path);
+  const modifiedFiles = preparedEdits.map(({ edit }) => edit.path);
   const remainingFailures: CheckFailure[] = [];
 
   for (const check of verifyCommands) {

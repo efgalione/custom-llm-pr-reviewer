@@ -185,4 +185,48 @@ describe('runRemediation', () => {
     expect(outcome.modifiedFiles).toEqual([]);
     expect(commandRunner).not.toHaveBeenCalled();
   });
+
+  it('applies targeted replacements without corrupting unrelated lines or $1 patterns', async () => {
+    const repoRoot = createTempRepo();
+    writeFileSync(
+      join(repoRoot, 'sample.ts'),
+      "const lines = raw.split(/\\r?\\n/);\nfunction redact(t: string) {\n  return t;\n}\n",
+      'utf8',
+    );
+
+    const client = createMockClient(
+      JSON.stringify({
+        summary: 'Restored secret redaction.',
+        edits: [
+          {
+            path: 'sample.ts',
+            replacements: [
+              {
+                search: 'function redact(t: string) {\n  return t;\n}',
+                replace:
+                  "function redact(t: string) {\n  return t.replace(/([?&]key=)[^&\\s]+/gi, '$1[REDACTED]');\n}",
+              },
+            ],
+            reason: 'Restore key redaction without touching unrelated lines.',
+          },
+        ],
+      }),
+    );
+
+    const commandRunner = vi.fn().mockReturnValue({ ok: true, output: 'ok' });
+
+    const outcome = await runRemediation({
+      repoRoot,
+      failures: [{ check: 'test', command: 'npm test', output: 'fail' }],
+      verifyCommands: [{ check: 'test', command: 'npm test' }],
+      client,
+      commandRunner,
+      contextFiles: ['sample.ts'],
+    });
+
+    expect(outcome.fixed).toBe(true);
+    const updated = readFileSync(join(repoRoot, 'sample.ts'), 'utf8');
+    expect(updated).toContain('raw.split(/\\r?\\n/)');
+    expect(updated).toContain("'$1[REDACTED]'");
+  });
 });
