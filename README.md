@@ -71,19 +71,16 @@ npm run build
 # 3. Review the included sample diff
 npm run review -- samples/sample.diff
 
-# 4. Review current working tree changes (unstaged, staged, and untracked; lockfiles excluded by default)
+# 4. Review working tree changes (unstaged, staged, untracked), falling back to unpushed commits if clean
 npm run review
 
-# 5. Review committed, unpushed changes (falls back to origin base branch)
-npm run review -- --unpushed
-
-# 6. Include lockfiles (package-lock.json, yarn.lock, pnpm-lock.yaml, npm-shrinkwrap.json)
+# 5. Include lockfiles (package-lock.json, yarn.lock, pnpm-lock.yaml, npm-shrinkwrap.json)
 npm run review -- --include-lockfiles
 
-# 7. Run in dev mode or display CLI help
+# 6. Run in dev mode or display CLI help
 npm run dev -- --help
 
-# 8. Run the live LLM evaluation suite (requires GEMINI_API_KEY)
+# 7. Run the live LLM evaluation suite (requires GEMINI_API_KEY)
 npm run eval
 ```
 
@@ -104,7 +101,7 @@ If Node.js fails with:
 pass the system CA certificate bundle via `NODE_EXTRA_CA_CERTS` (on macOS, `/etc/ssl/cert.pem`):
 
 ```bash
-NODE_EXTRA_CA_CERTS=/etc/ssl/cert.pem npm run review -- --unpushed
+NODE_EXTRA_CA_CERTS=/etc/ssl/cert.pem npm run review
 ```
 
 To make it permanent in your shell (`~/.zshrc` or `~/.bashrc`):
