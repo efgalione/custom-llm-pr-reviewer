@@ -146,4 +146,30 @@ export const EVAL_CASES: readonly EvalCase[] = [
       },
     ],
   },
+  {
+    id: 'breaking-cli-change-and-untested-fallback',
+    complexity: 'medium',
+    description: 'Removes a public CLI flag without deprecation and adds an untested fallback.',
+    diff: [
+      'diff --git a/src/cli.ts b/src/cli.ts',
+      '--- a/src/cli.ts',
+      '+++ b/src/cli.ts',
+      '@@ -1,8 +1,11 @@',
+      '-export function parseArgs(args: string[]): { legacyMode: boolean } {',
+      '-  return { legacyMode: args.includes("--legacy") };',
+      '+export function parseArgs(args: string[]): { mode: string } {',
+      '+  if (args.includes("--legacy")) {',
+      '+    throw new Error("Unknown option: --legacy");',
+      '+  }',
+      '+  return { mode: process.env.APP_MODE || "default" };',
+      ' }',
+    ].join('\n'),
+    expectedApproved: false,
+    expectedFindings: [
+      {
+        keywords: ['breaking', 'legacy', 'flag', 'compat'],
+        minSeverity: 'HIGH',
+      },
+    ],
+  },
 ];
