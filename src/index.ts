@@ -22,14 +22,12 @@ export interface LoadedDiff {
 }
 
 export interface LoadDiffOptions {
-  unpushed?: boolean;
   includeLockfiles?: boolean;
   gitRunner?: GitRunner;
 }
 
 export interface ParsedCliArgs {
   help: boolean;
-  unpushed: boolean;
   includeLockfiles: boolean;
   diffFilePath?: string;
 }
@@ -198,15 +196,12 @@ export function resolveUnpushedBaseRef(gitRunner: GitRunner = defaultGitRunner):
 
 export function parseCliArgs(args: string[]): ParsedCliArgs {
   let help = false;
-  let unpushed = false;
   let includeLockfiles = false;
   let diffFilePath: string | undefined;
 
   for (const arg of args) {
     if (arg === '-h' || arg === '--help') {
       help = true;
-    } else if (arg === '--unpushed') {
-      unpushed = true;
     } else if (arg === '--include-lockfiles') {
       includeLockfiles = true;
     } else if (arg.startsWith('-')) {
@@ -218,23 +213,15 @@ export function parseCliArgs(args: string[]): ParsedCliArgs {
     }
   }
 
-  if (unpushed && diffFilePath !== undefined) {
-    throw new Error('Cannot combine --unpushed with a diff file path.');
-  }
-
   if (includeLockfiles && diffFilePath !== undefined) {
     throw new Error('Cannot combine --include-lockfiles with a diff file path.');
   }
 
-  return { help, unpushed, includeLockfiles, diffFilePath };
+  return { help, includeLockfiles, diffFilePath };
 }
 
 export function loadDiffInput(diffFilePath?: string, options: LoadDiffOptions = {}): LoadedDiff {
-  const { unpushed = false, includeLockfiles = false, gitRunner = defaultGitRunner } = options;
-
-  if (unpushed && diffFilePath) {
-    throw new Error('Cannot combine --unpushed with a diff file path.');
-  }
+  const { includeLockfiles = false, gitRunner = defaultGitRunner } = options;
 
   if (includeLockfiles && diffFilePath) {
     throw new Error('Cannot combine --include-lockfiles with a diff file path.');
@@ -258,28 +245,6 @@ export function loadDiffInput(diffFilePath?: string, options: LoadDiffOptions = 
     ? ''
     : ' (lockfiles are excluded by default; re-run with `--include-lockfiles` to include them)';
 
-  if (unpushed) {
-    const baseArgs = ['diff', `${resolveUnpushedBaseRef(gitRunner)}...HEAD`];
-    const gitArgs = appendLockfileExclusions(baseArgs, includeLockfiles);
-    const source = `git ${baseArgs.join(' ')}`;
-
-    let content: string;
-    try {
-      content = gitRunner(gitArgs).trim();
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(
-        `Failed to read '${source}'. Ensure you are inside a git repository or pass a diff file path. Details: ${message}`,
-      );
-    }
-
-    if (!content) {
-      throw new Error(`No committed, unpushed changes found from \`${source}\`${lockfileNote}.`);
-    }
-
-    return { source, content };
-  }
-
   const source = 'git diff';
   let content: string;
   try {
@@ -291,13 +256,41 @@ export function loadDiffInput(diffFilePath?: string, options: LoadDiffOptions = 
     );
   }
 
-  if (!content) {
+  if (content) {
+    return { source, content };
+  }
+
+  let baseRef: string;
+  try {
+    baseRef = resolveUnpushedBaseRef(gitRunner);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
     throw new Error(
-      `No unstaged, staged, or untracked changes found from \`git diff\`${lockfileNote}. Modify or add files, use \`--unpushed\` for committed changes, or pass a diff file (e.g. \`npm run review -- samples/sample.diff\`).`,
+      `No unstaged, staged, or untracked changes found from \`git diff\`${lockfileNote}, and fallback to unpushed commits failed: ${message}`,
     );
   }
 
-  return { source, content };
+  const baseArgs = ['diff', `${baseRef}...HEAD`];
+  const gitArgs = appendLockfileExclusions(baseArgs, includeLockfiles);
+  const unpushedSource = `git ${baseArgs.join(' ')}`;
+
+  let unpushedContent: string;
+  try {
+    unpushedContent = gitRunner(gitArgs).trim();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Failed to read '${unpushedSource}'. Ensure you are inside a git repository or pass a diff file path. Details: ${message}`,
+    );
+  }
+
+  if (!unpushedContent) {
+    throw new Error(
+      `No unstaged, staged, or untracked changes found from \`git diff\` or committed unpushed changes from \`${unpushedSource}\`${lockfileNote}. Modify or add files, commit changes, or pass a diff file (e.g. \`npm run review -- samples/sample.diff\`).`,
+    );
+  }
+
+  return { source: unpushedSource, content: unpushedContent };
 }
 
 export function buildReviewPrompt(diff: string): string {
@@ -399,12 +392,10 @@ function printHelp(): void {
       '',
       'Usage:',
       '  npm run review -- [path/to/file.diff]',
-      '  npm run review                         (reads unstaged, staged, and untracked changes)',
-      '  npm run review -- --unpushed           (reviews committed, unpushed changes)',
+      '  npm run review                         (reviews working tree changes, or unpushed commits if clean)',
       '  npm run review -- --include-lockfiles  (includes lockfiles in git diff)',
       '',
       'Options:',
-      '  --unpushed           Diff committed changes not yet pushed to upstream (fallback: origin base)',
       '  --include-lockfiles  Include lockfiles (package-lock.json, yarn.lock, pnpm-lock.yaml, npm-shrinkwrap.json)',
       '  -h, --help           Show this help message',
       '',
@@ -427,7 +418,6 @@ export async function main(args: string[] = process.argv.slice(2)): Promise<void
   const apiKey = process.env.GEMINI_API_KEY ?? '';
 
   const diff = loadDiffInput(parsed.diffFilePath, {
-    unpushed: parsed.unpushed,
     includeLockfiles: parsed.includeLockfiles,
   });
   const client = createGeminiClient(apiKey);
