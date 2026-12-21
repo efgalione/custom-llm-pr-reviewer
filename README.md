@@ -1,4 +1,4 @@
-# custom-llm-pr-reviewer
+# LLM-Powered PR Reviewer
 
 > **Powered by Antigravity** — built and tested at no cost.
 
