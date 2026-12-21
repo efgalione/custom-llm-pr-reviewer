@@ -24,6 +24,13 @@ flowchart TD
     H -->|Invalid| J["Descriptive error (exit code 1)"]
 ```
 
+## AI & Agentic Design Patterns
+
+- **LLM-as-a-Judge (`evals/`)**: Evaluates PR review findings, severity accuracy, and structured JSON output against test cases.
+- **Reflection**: Agentic CI remediation inspects lint, test, coverage, and security failures, applies fixes, and re-runs checks.
+- **Tool Use**: Runs external CLI commands and GitHub workflows (`.github/workflows/agentic-pr-checks.yml`) to validate changes and open remediation PRs.
+- **Human-in-the-Loop (HITL)**: Remediation PRs are never auto-merged and require human review.
+
 ## Project Structure
 
 ```text
